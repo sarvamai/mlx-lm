@@ -163,3 +163,6 @@ final-ckpt-reorganized/
 sov30b-feb6-dwq-2k/
 test_image.png
 test_scene.png
+vLLM-ocr/*
+yolov8n.pt
+api_test_response.json
