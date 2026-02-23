@@ -1,0 +1,18 @@
+{
+  "blocks": [
+    {
+      "block_id": "block_001",
+      "layout_tag": "paragraph",
+      "confidence": 1.0,
+      "reading_order": 1,
+      "bbox": [
+        0.0,
+        0.0,
+        783.0,
+        615.0
+      ],
+      "text": "15.6.2017\nRECOMMANDATIONS\nCOUNCIL\nRECOMMANDATIONS\nCOUNCIL\n# COUNCIL\nCOUNCIL RECOMMENDATION\nof 22 May 2017\non the European Qualifications Framework for lifelong learning and repealing the recommendation of the European Parliament and of the Council of 23 April 2008 on the establishment of the European Qualifications Framework for lifelong learning\n(2017/C 189/03)\nTHE COUNCIL OF THE EUROPEAN UNION\n(2017/C 189/65)\nThe Council of the European Union,\nHaving regard to the Treaty on the Functioning of the European Union, and in particular Articles 165 and 166 thereof,\nHaving regard to the proposal from the European Commission,\nWhereas:\nQualifications serve a variety of purposes. They signal to employers what their holders in principle know and are able to do (learning outcomes). They may be a prerequisite for accessing certain regulated professions. They help education and training authorities and providers to determine the level and content of learning acquired by an individual. They are also important for an individual as an expression of personal achievement. Therefore qualifications play an important role in raising employability, easing mobility and access to further education."
+    }
+  ],
+  "markdown": "15.6.2017\nRECOMMANDATIONS\nCOUNCIL\nRECOMMANDATIONS\nCOUNCIL\n# COUNCIL\nCOUNCIL RECOMMENDATION\nof 22 May 2017\non the European Qualifications Framework for lifelong learning and repealing the recommendation of the European Parliament and of the Council of 23 April 2008 on the establishment of the European Qualifications Framework for lifelong learning\n(2017/C 189/03)\nTHE COUNCIL OF THE EUROPEAN UNION\n(2017/C 189/65)\nThe Council of the European Union,\nHaving regard to the Treaty on the Functioning of the European Union, and in particular Articles 165 and 166 thereof,\nHaving regard to the proposal from the European Commission,\nWhereas:\nQualifications serve a variety of purposes. They signal to employers what their holders in principle know and are able to do (learning outcomes). They may be a prerequisite for accessing certain regulated professions. They help education and training authorities and providers to determine the level and content of learning acquired by an individual. They are also important for an individual as an expression of personal achievement. Therefore qualifications play an important role in raising employability, easing mobility and access to further education."
+}

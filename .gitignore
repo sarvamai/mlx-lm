@@ -159,3 +159,11 @@ sarvam_moe-mxfp4
 ckpt-28232/
 sft-sov-30b-128k-1201/
 sarvam_moe_sft-dwq/
+final-ckpt-reorganized/
+sov30b-feb6-dwq-2k/
+test_image.png
+test_scene.png
+vLLM-ocr/*
+yolov8n.pt
+api_test_response.json
+akshar-mlx/sample/output/*
