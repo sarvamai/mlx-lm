@@ -166,3 +166,4 @@ test_scene.png
 vLLM-ocr/*
 yolov8n.pt
 api_test_response.json
+akshar-mlx/sample/output/*

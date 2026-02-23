@@ -4,43 +4,12 @@
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import numpy as np
-
 import mlx.core as mx
 import mlx.nn as nn
 
-
+from .activations import swiglu
 from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_attention
 from .switch_layers import SwitchGLU
-
-
-@dataclass
-class SarvamMoEModelOutputWithPast:
-    last_hidden_state: mx.array = None
-    past_key_values: Optional[List[mx.array]] = None
-    hidden_states: Optional[Tuple[mx.array]] = None
-    attentions: Optional[Tuple[mx.array]] = None
-    router_logits: Optional[Tuple[mx.array]] = None
-
-
-@dataclass
-class SarvamMoECausalLMOutputWithPast:
-    loss: Optional[mx.array] = None
-    logits: Optional[mx.array] = None
-    past_key_values: Optional[List[mx.array]] = None
-    hidden_states: Optional[Tuple[mx.array]] = None
-    attentions: Optional[Tuple[mx.array]] = None
-
-    z_loss: Optional[mx.array] = None
-    aux_loss: Optional[mx.array] = None
-    router_logits: Optional[Tuple[mx.array]] = None
-
-
-
-
-
-
-
 
 
 @dataclass
@@ -98,9 +67,6 @@ class ModelArgs(BaseModelArgs):
 
 
 
-class SarvamMoERMSNorm(nn.RMSNorm):
-    def __init__(self, dims: int, eps: float = 1e-6):
-        super().__init__(dims, eps)
 
 
 class SarvamMoEMLP(nn.Module):
@@ -111,7 +77,7 @@ class SarvamMoEMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, args.hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 class SarvamMoEAttention(nn.Module):
     def __init__(self, args: ModelArgs):
@@ -133,8 +99,8 @@ class SarvamMoEAttention(nn.Module):
         )
 
         if args.use_qk_norm:
-            self.query_layernorm = SarvamMoERMSNorm(self.head_dim, eps=args.rms_norm_eps)
-            self.key_layernorm = SarvamMoERMSNorm(self.head_dim, eps=args.rms_norm_eps)
+            self.query_layernorm = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
+            self.key_layernorm = nn.RMSNorm(self.head_dim, eps=args.rms_norm_eps)
         else:
             self.query_layernorm = None
             self.key_layernorm = None
@@ -201,137 +167,49 @@ class SarvamMoEGate(nn.Module):
         self.topk_group = args.topk_group
         self.routed_scaling_factor = args.routed_scaling_factor
         
-        # Use direct parameter for weight to match checkpoint structure (nn.Parameter in Torch)
-        # Shape: (num_experts, hidden_size)
-        scale = args.hidden_size ** -0.5
-        self.weight = mx.random.uniform(
-            low=-scale, high=scale,
-            shape=(args.num_experts, args.hidden_size)
-        )
+        # Use nn.Linear so the gate weight can be quantized
+        self.linear = nn.Linear(args.hidden_size, args.num_experts, bias=False)
         
         if args.moe_router_enable_expert_bias:
             self.expert_bias = mx.zeros((args.num_experts,))
         else:
             self.expert_bias = None
 
-    def _topk(self, x: mx.array, k: int):
-        inds = mx.argpartition(x, kth=-k, axis=-1)[..., -k:]
-        vals = mx.take_along_axis(x, inds, axis=-1)
-        # Sort by score desc
-        order = mx.argsort(vals, axis=-1)[..., ::-1]
-        inds = mx.take_along_axis(inds, order, axis=-1)
-        vals = mx.take_along_axis(vals, order, axis=-1)
-        return inds, vals
-
-    def group_limited_topk(self, scores: mx.array):
-        if self.n_group == 1:
-            return self._topk(scores, self.top_k)
-        
-        num_tokens, num_experts = scores.shape
-        group_scores = scores.reshape(num_tokens, self.n_group, -1)
-        # Sum of top 2 in each group
-        # mx.topk returns values directly (unsorted, but sum doesn't care)
-        top2_vals = mx.topk(group_scores, k=2, axis=-1)
-        group_score_sums = top2_vals.sum(axis=-1)
-        
-        # Select topk groups
-        # We need indices here, so we use _topk (which wraps argpartition+sort)
-        group_idx, _ = self._topk(group_score_sums, k=self.topk_group)
-        
-        # Create mask
-        # Reference: group_mask.scatter_(1, group_idx, 1)
-        # MLX supports scatter via advanced indexing
-        group_mask = mx.zeros((num_tokens, self.n_group), dtype=scores.dtype)
-        # [B, Kg] indices
-        batch_col = mx.arange(num_tokens)[:, None]
-        group_mask[batch_col, group_idx] = 1 # Set selected groups to 1
-        
-        # Expand mask to experts: [B, n_group] -> [B, n_group, 1] -> broadcast
-        # experts_per_group implied by reshape
-        experts_per_group = num_experts // self.n_group
-        
-        # We can reshape mask to [B, num_experts] by repeating elements?
-        # group_mask: [B, G]. We want [B, G * E_per_G] where each expert in group G gets mask[g]
-        score_mask = mx.repeat(group_mask[:, :, None], experts_per_group, axis=2)
-        score_mask = score_mask.reshape(num_tokens, num_experts)
-        
-        # Apply mask
-        neg_inf = -1e9
-        masked_scores = mx.where(score_mask > 0, scores, neg_inf)
-        
-        # Final global topk
-        return self._topk(masked_scores, self.top_k)
-
     def __call__(self, x: mx.array):
-        # x: [B, L, H], weight: [E, H]
-        # logits: [B, L, E] = x @ weight.T
-        logits = x @ self.weight.T
+        logits = self.linear(x)
         scores = mx.sigmoid(logits)
         
         scores_for_routing = scores
         if self.expert_bias is not None:
-             scores_for_routing = scores_for_routing + self.expert_bias
+            scores_for_routing = scores + self.expert_bias
+
+        k = self.top_k
+
+        # Simple top-k: argpartition works directly on 3D tensors, no flatten needed
+        inds = mx.argpartition(scores_for_routing, kth=-k, axis=-1)[..., -k:]
         
-        # Reshape for routing logic which typically expects 2D [Tokens, Experts] 
-        # (though our implementation handles broadcasting, group_limited_topk assumes 2D)
+        # Gather weights from original sigmoid scores (without bias)
+        topk_weight = mx.take_along_axis(scores, inds, axis=-1)
         
-        B, L, E = scores_for_routing.shape
-        scores_flat = scores_for_routing.reshape(-1, E)
-        
-        # Routing
-        inds_flat, _ = self.group_limited_topk(scores_flat)
-        
-        # Reshape back to [B, L, k]
-        inds = inds_flat.reshape(B, L, self.top_k)
-        
-        # Gather weights from original scores (sigmoid, no bias)
-        gathered_scores = mx.take_along_axis(scores, inds, axis=-1)
-        
-        if self.top_k > 1:
-            denom = gathered_scores.sum(axis=-1, keepdims=True) + 1e-20
-            topk_weight = gathered_scores / denom
-        else:
-            topk_weight = gathered_scores
+        # Normalize
+        if k > 1:
+            topk_weight = topk_weight / (topk_weight.sum(axis=-1, keepdims=True) + 1e-20)
             
         topk_weight = topk_weight * self.routed_scaling_factor
         
-        return inds, topk_weight, logits
-
-
-class SarvamMoEExperts(nn.Module):
-    def __init__(self, args: ModelArgs):
-        super().__init__()
-        # We use SwitchGLU for efficient MoE execution in MLX
-        self.switch_mlp = SwitchGLU(
-            args.hidden_size, 
-            args.moe_intermediate_size, 
-            args.num_experts, 
-            bias=False
-        )
-        
-    def __call__(self, x: mx.array, topk_inds: mx.array, topk_weights: mx.array) -> mx.array:
-        # switch_mlp expects (x, indices) and returns expert outputs
-        # We then need to weight them.
-        
-        # SwitchGLU in mlx_lm typically takes (x, indices). 
-        # But wait, SwitchGLU returns the aggregated output if it handles the gathering?
-        # Let's check SwitchGLU implementation via memory or assumption.
-        # Usually: y = switch_mlp(x, inds) -> returns result for each token?
-        # If it returns [B, L, TopK, Dim], we sum.
-        # Checking previous sarvam_moe.py:
-        # y = self.switch_mlp(x, inds)
-        # y = (y * scores[..., None]).sum(axis=-2)
-        
-        y = self.switch_mlp(x, topk_inds)
-        y = (y * topk_weights[..., None]).sum(axis=-2)
-        return y
+        return inds, topk_weight
 
 
 class SarvamMoESparseMoeBlock(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.gate = SarvamMoEGate(args)
-        self.experts = SarvamMoEExperts(args)
+        self.switch_mlp = SwitchGLU(
+            args.hidden_size,
+            args.moe_intermediate_size,
+            args.num_experts,
+            bias=False,
+        )
         
         if args.num_shared_experts > 0:
             shared_inter_size = args.moe_intermediate_size * args.num_shared_experts
@@ -340,29 +218,27 @@ class SarvamMoESparseMoeBlock(nn.Module):
             self.shared_experts = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        identity = x
-        topk_inds, topk_weights, router_logits = self.gate(x)
+        inds, weights = self.gate(x)
         
-        y = self.experts(x, topk_inds, topk_weights)
+        y = self.switch_mlp(x, inds)
+        y = (y * weights[..., None]).sum(axis=-2)
         
         if self.shared_experts is not None:
-             y = y + self.shared_experts(identity)
+            y = y + self.shared_experts(x)
              
-        return y, router_logits
+        return y
 
 
 class SarvamMoEDecoderLayer(nn.Module):
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
         self.hidden_size = args.hidden_size
-        self.attention = SarvamMoEAttention(args) # Renamed to match reference and checkpoint
+        self.attention = SarvamMoEAttention(args)
 
-        self.input_layernorm = SarvamMoERMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self.post_attention_layernorm = SarvamMoERMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.input_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.post_attention_layernorm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
         first_k_dense = args.first_k_dense_replace
-        
-        # Condition from reference: (config.num_experts is not None and layer_idx >= config.first_k_dense_replace)
         is_moe = (args.num_experts > 0) and (layer_idx >= first_k_dense)
         
         if is_moe:
@@ -375,23 +251,12 @@ class SarvamMoEDecoderLayer(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
-        output_attentions: bool = False,
-        output_router_logits: bool = False,
-        **kwargs,
     ) -> mx.array:
         r = self.attention(self.input_layernorm(x), mask, cache)
         h = x + r
-        
         r = self.mlp(self.post_attention_layernorm(h))
-        
-        router_logits = None
-        if isinstance(r, tuple):
-            r, rl = r
-            if output_router_logits:
-                router_logits = rl
-            
         out = h + r
-        return out, router_logits
+        return out
 
 
 class SarvamMoEModel(nn.Module):
@@ -402,14 +267,13 @@ class SarvamMoEModel(nn.Module):
         self.layers = [
             SarvamMoEDecoderLayer(args, i) for i in range(args.num_hidden_layers)
         ]
-        self.norm = SarvamMoERMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
     def __call__(
         self,
         inputs: mx.array,
         cache=None,
         input_embeddings: Optional[mx.array] = None,
-        output_router_logits: bool = False,
     ):
         if input_embeddings is not None:
             h = input_embeddings
@@ -419,33 +283,12 @@ class SarvamMoEModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        mask = None
-        mask = None
-        if h.shape[1] > 1:
-            mask = create_attention_mask(h, cache)
-
-        all_router_logits = [] if output_router_logits else None
+        mask = create_attention_mask(h, cache[0])
 
         for layer, c in zip(self.layers, cache):
-            h, router_logits = layer(
-                h, 
-                mask, 
-                c, 
-                output_router_logits=output_router_logits
-            )
-            if output_router_logits and router_logits is not None:
-                all_router_logits.append(router_logits)
+            h = layer(h, mask, c)
 
-        out = self.norm(h)
-        
-        if output_router_logits:
-             return SarvamMoEModelOutputWithPast(
-                 last_hidden_state=out,
-                 past_key_values=cache,
-                 router_logits=tuple(all_router_logits) if all_router_logits else None
-             )
-
-        return out
+        return self.norm(h)
 
 
 class SarvamMoEForCausalLM(nn.Module):
@@ -462,31 +305,12 @@ class SarvamMoEForCausalLM(nn.Module):
         inputs: mx.array,
         cache=None,
         input_embeddings: Optional[mx.array] = None,
-        output_router_logits: bool = False,
     ):
-        outputs = self.model(inputs, cache, input_embeddings, output_router_logits=output_router_logits)
-        
-        if output_router_logits and isinstance(outputs, SarvamMoEModelOutputWithPast):
-            hidden_state = outputs.last_hidden_state
-            
-            if self.args.tie_word_embeddings:
-                logits = self.model.embed_tokens.as_linear(hidden_state)
-            else:
-                logits = self.lm_head(hidden_state)
-            
-            return SarvamMoECausalLMOutputWithPast(
-                logits=logits,
-                past_key_values=outputs.past_key_values,
-                router_logits=outputs.router_logits,
-                hidden_states=outputs.hidden_states,
-                attentions=outputs.attentions,
-            )
-        
-        # Simple tensor output
+        out = self.model(inputs, cache, input_embeddings)
         if self.args.tie_word_embeddings:
-            out = self.model.embed_tokens.as_linear(outputs)
+            out = self.model.embed_tokens.as_linear(out)
         else:
-            out = self.lm_head(outputs)
+            out = self.lm_head(out)
         return out
 
 
@@ -506,6 +330,15 @@ class Model(SarvamMoEForCausalLM):
     @property
     def n_kv_heads(self):
         return self.args.num_key_value_heads
+
+    @property
+    def quant_predicate(self):
+        def predicate(path, _):
+            # Keep the MoE gate at 8-bit for routing accuracy
+            if "mlp.gate.linear" in path:
+                return {"group_size": 64, "bits": 8}
+            return True
+        return predicate
 
 
 
@@ -556,7 +389,22 @@ class Model(SarvamMoEForCausalLM):
                     
                     if w_list:
                         stacked = mx.stack(w_list)
-                        weights[f"{mlp_prefix}.experts.switch_mlp.{n}.weight"] = stacked
+                        weights[f"{mlp_prefix}.switch_mlp.{n}.weight"] = stacked
+
+        # Remap checkpoint keys for structural changes:
+        # 1. experts.switch_mlp.* → switch_mlp.* (removed SarvamMoEExperts wrapper)
+        # 2. gate.weight → gate.linear.weight (gate is now nn.Linear)
+        remap = {}
+        for k in list(weights.keys()):
+            new_k = k
+            if ".mlp.experts.switch_mlp." in new_k:
+                new_k = new_k.replace(".mlp.experts.switch_mlp.", ".mlp.switch_mlp.")
+            if ".mlp.gate.weight" in new_k and ".mlp.gate.linear.weight" not in new_k:
+                new_k = new_k.replace(".mlp.gate.weight", ".mlp.gate.linear.weight")
+            if new_k != k:
+                remap[k] = new_k
+        for old_k, new_k in remap.items():
+            weights[new_k] = weights.pop(old_k)
 
         return weights
 
